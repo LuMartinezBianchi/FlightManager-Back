@@ -87,7 +87,6 @@ export async function validarVuelos(
     if (!esFechaReal(date)) errores.push({ fila: n, mensaje: "La fecha no es válida (AAAA-MM-DD)" });
     if (!IATA.test(from)) errores.push({ fila: n, mensaje: "Origen inválido (código IATA de 3 letras)" });
     if (!IATA.test(to)) errores.push({ fila: n, mensaje: "Destino inválido (código IATA de 3 letras)" });
-    if (from && from === to) errores.push({ fila: n, mensaje: "El origen no puede ser igual al destino" });
     if (!HORA.test(dep)) errores.push({ fila: n, mensaje: "La hora de salida no es válida (HH:mm)" });
     if (!HORA.test(arr)) errores.push({ fila: n, mensaje: "La hora de llegada no es válida (HH:mm)" });
     if (errores.length > antes) return;
@@ -157,7 +156,7 @@ export function validarDias(
 }
 
 // -----------------------------------------------------------------------------
-// 4. Libro de vuelo  (PUT /api/libro/:number/:fecha)
+// 4. Libro de vuelo  (PUT /api/libro/:vueloId)
 // -----------------------------------------------------------------------------
 
 // Campos de tiempo del formulario ("h:mm"), todos opcionales. En la base van en horas decimales.
@@ -170,6 +169,7 @@ export const CAMPOS_TIEMPO = [
 
 type CampoTiempo = (typeof CAMPOS_TIEMPO)[number];
 
+// fecha, desde y hasta se guardan en el vuelo, no en la hoja.
 export type HojaValida = {
   fecha: string;
   horaSalida: string;
@@ -213,10 +213,8 @@ export async function validarHoja(
   const d = (entrada ?? {}) as Record<string, unknown>;
   const errores: Record<string, string> = {};
 
-  // La fecha llega partida en anio / mes / dia.
-  const dia = leer(d.dia);
-  const fecha = `${leer(d.anio)}-${leer(d.mes).padStart(2, "0")}-${dia.padStart(2, "0")}`;
-  if (!esFechaReal(fecha)) errores.dia = "La fecha no existe";
+  const fecha = leer(d.fecha); // AAAA-MM-DD
+  if (!esFechaReal(fecha)) errores.fecha = "La fecha no existe";
 
   const horaSalida = leer(d.horaSalida);
   const horaLlegada = leer(d.horaLlegada);

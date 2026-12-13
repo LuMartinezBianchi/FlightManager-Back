@@ -18,7 +18,6 @@ model Piloto {
   token        String?        @unique
   vuelos       Vuelo[]
   programacion Programacion[]
-  hojas        PlanDeVuelo[]
 
   @@map("pilotos")
 }
@@ -50,6 +49,8 @@ model Vuelo {
   duration      String
   aircraft      String?
   crew          String?
+  // Hoja del libro de este vuelo (como maximo una). No es una columna.
+  hoja          PlanDeVuelo?
 
   // El mismo numero de vuelo puede repetirse en otro dia (y en otro piloto): la clave es piloto + numero + fecha
   @@unique([pilotoId, number, date])
@@ -71,15 +72,11 @@ model Programacion {
 
 model PlanDeVuelo {
   id                      Int       @id @default(autoincrement())
-  pilotoId                Int
-  piloto                  Piloto    @relation(fields: [pilotoId], references: [id])
-  // Vuelo de la programación al que pertenece la hoja (número + fecha, igual que en vuelos)
-  number                  String
-  // Día, mes y año de la hoja, unidos en una fecha
-  fecha                   DateTime
+  // Vuelo al que pertenece la hoja (vuelos.id). Si se borra el vuelo, se borra su hoja.
+  vueloId                 Int       @unique
+  vuelo                   Vuelo     @relation(fields: [vueloId], references: [id], onDelete: Cascade)
+  // Fecha, origen y destino no estan aca: son los del vuelo
   horaSalida              String
-  desde                   String
-  hasta                   String
   horaLlegada             String
   finalidadVuelo          String
   marca                   String
@@ -108,6 +105,5 @@ model PlanDeVuelo {
   // Firma del titular como PNG en base64 (data URL). Es obligatoria: sin firma el back rechaza la hoja
   firma                   String
 
-  @@unique([pilotoId, number, fecha])
   @@map("plan_de_vuelo")
 }

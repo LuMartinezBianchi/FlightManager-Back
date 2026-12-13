@@ -23,6 +23,9 @@ const COLUMNA_FIRMA = 28; // AC (base 0)
 
 type Hoja = Awaited<ReturnType<typeof prisma.planDeVuelo.findMany>>[number];
 
+// Para escribir el libro hacen falta ademas la fecha y los aeropuertos, que son del vuelo
+type HojaConVuelo = Hoja & { vuelo: { date: Date; origin: { icao: string }; destination: { icao: string } } };
+
 // Una hoja esta completa (verde) si tiene travesia o sobre aerodromo, aterrizajes, discriminacion y firma
 export function hojaCompleta(h: Hoja) {
   const sobreOTravesia = COLUMNAS_TIEMPO.slice(0, 8).some(([, campo]) => h[campo] !== null);
@@ -38,29 +41,30 @@ const horaAExcel = (hora: string) => {
 
 export type ResultadoExportacion = { ok: true; archivo: Buffer } | { ok: false; error: string };
 
-export async function exportarLibro(vuelos: { number: string; date: string }[], pilotoId: number): Promise<ResultadoExportacion> {
+export async function exportarLibro(vueloIds: number[], pilotoId: number): Promise<ResultadoExportacion> {
   // Solo las hojas de este piloto: si pide una ajena, "no hay hoja" y falla como si no existiera.
   const hojas = await prisma.planDeVuelo.findMany({
-    where: { pilotoId, OR: vuelos.map((v) => ({ number: v.number, fecha: new Date(`${v.date}T00:00:00Z`) })) },
-    orderBy: [{ fecha: 'asc' }, { horaSalida: 'asc' }],
+    where: { vueloId: { in: vueloIds }, vuelo: { pilotoId } },
+    include: { vuelo: { include: { origin: true, destination: true } } },
+    orderBy: [{ vuelo: { date: 'asc' } }, { horaSalida: 'asc' }],
   });
 
-  if (hojas.length !== vuelos.length) return { ok: false, error: 'Hay vuelos sin hoja en el libro' };
+  if (hojas.length !== vueloIds.length) return { ok: false, error: 'Hay vuelos sin hoja en el libro' };
   const incompletas = hojas.filter((h) => !hojaCompleta(h));
   if (incompletas.length > 0) {
-    return { ok: false, error: `Solo se pueden exportar hojas completas: ${incompletas.map((h) => h.number).join(', ')}` };
+    return { ok: false, error: `Solo se pueden exportar hojas completas: ${incompletas.map((h) => h.vuelo.number).join(', ')}` };
   }
 
   return { ok: true, archivo: await construirLibro(hojas) };
 }
 
 // Arma el .xlsx a partir de la plantilla con las hojas ya validadas
-export async function construirLibro(hojas: Hoja[]): Promise<Buffer> {
+export async function construirLibro(hojas: HojaConVuelo[]): Promise<Buffer> {
   const libro = new ExcelJS.Workbook();
   await libro.xlsx.readFile(PLANTILLA);
   const plantilla = libro.worksheets[0];
 
-  const paginas: Hoja[][] = [];
+  const paginas: HojaConVuelo[][] = [];
   for (let i = 0; i < hojas.length; i += FILAS_POR_PAGINA) paginas.push(hojas.slice(i, i + FILAS_POR_PAGINA));
 
   // Una copia de la plantilla vacia por cada pagina extra
@@ -75,17 +79,17 @@ export async function construirLibro(hojas: Hoja[]): Promise<Buffer> {
 
   paginas.forEach((pagina, indice) => {
     const ws = hojasExcel[indice];
-    ws.getCell('A1').value = `AÑO ${pagina[0].fecha.getUTCFullYear()}`;
+    ws.getCell('A1').value = `AÑO ${pagina[0].vuelo.date.getUTCFullYear()}`;
 
     pagina.forEach((hoja, i) => {
       const fila = PRIMERA_FILA + i;
       const celda = (col: string) => ws.getCell(`${col}${fila}`);
 
-      celda('A').value = hoja.fecha.getUTCDate();
-      celda('B').value = hoja.fecha.getUTCMonth() + 1;
+      celda('A').value = hoja.vuelo.date.getUTCDate();
+      celda('B').value = hoja.vuelo.date.getUTCMonth() + 1;
       celda('C').value = horaAExcel(hoja.horaSalida);
-      celda('D').value = hoja.desde;
-      celda('E').value = hoja.hasta;
+      celda('D').value = hoja.vuelo.origin.icao;
+      celda('E').value = hoja.vuelo.destination.icao;
       celda('F').value = horaAExcel(hoja.horaLlegada);
       celda('G').value = hoja.finalidadVuelo;
       celda('H').value = hoja.marca;

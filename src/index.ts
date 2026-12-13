@@ -9,14 +9,14 @@
 //   GET    /api/aeropuertos                  catalogo de aeropuertos
 //   GET    /api/vuelos                  (S)  lista de vuelos
 //   POST   /api/vuelos                  (S)  guarda una lista de vuelos
-//   PUT    /api/vuelos/:number/:fecha   (S)  reemplaza un vuelo
-//   DELETE /api/vuelos/:number/:fecha   (S)  borra un vuelo
-//   GET    /api/vuelos/:number/mapa     (S)  origen y destino con coordenadas
+//   PUT    /api/vuelos/:id              (S)  reemplaza un vuelo
+//   DELETE /api/vuelos/:id              (S)  borra un vuelo
+//   GET    /api/vuelos/:id/mapa         (S)  origen y destino con coordenadas
 //   GET    /api/programacion            (S)  tipo de actividad de cada dia
 //   POST   /api/programacion            (S)  guarda el tipo de cada dia
 //   POST   /api/importar                (S)  guarda dias y vuelos del .xlsx, todo o nada
 //   GET    /api/libro                   (S)  hojas del libro de vuelo
-//   PUT    /api/libro/:number/:fecha    (S)  crea o reemplaza una hoja
+//   PUT    /api/libro/:vueloId          (S)  crea o reemplaza una hoja
 //   POST   /api/libro/exportar          (S)  devuelve el libro en .xlsx
 //   GET    /api/meteo?icao=SAEZ,SACO         METAR de cada aeropuerto (NOAA)
 //
@@ -49,7 +49,6 @@ import {
   CAMPOS_TIEMPO,
   decimalATiempo,
   deFecha,
-  esFechaReal,
   validarDias,
   validarHoja,
   validarVuelos,
@@ -78,7 +77,7 @@ app.use((req, _res, next) => {
 
 // Rutas con sesion: sin token valido responden 401 y su codigo ni se ejecuta.
 // (health, registro, login, aeropuertos y meteo quedan abiertos.)
-app.use("/api/vuelos", requerirSesion); // incluye /api/vuelos/:number/mapa
+app.use("/api/vuelos", requerirSesion); // incluye /api/vuelos/:id/mapa
 app.use("/api/programacion", requerirSesion);
 app.use("/api/libro", requerirSesion); // incluye /api/libro/exportar
 app.use("/api/importar", requerirSesion);
@@ -98,6 +97,12 @@ function datosDeVuelo(vuelo: NuevoVuelo, idPorIata: Map<string, number>, pilotoI
     aircraft: vuelo.aircraft ?? null,
     crew: vuelo.crew ?? null,
   };
+}
+
+// El id que viene en la URL, o null si no es un entero positivo.
+function leerId(valor: string): number | null {
+  const id = Number(valor);
+  return Number.isInteger(id) && id > 0 ? id : null;
 }
 
 // Busca los aeropuertos por IATA y devuelve un mapa IATA -> id.
@@ -218,6 +223,7 @@ app.get("/api/vuelos", async (_req, res) => {
 
   res.json(
     vuelos.map((v) => ({
+      id: v.id,
       number: v.number,
       date: deFecha(v.date),
       from: v.origin.iata,
@@ -253,12 +259,11 @@ app.post("/api/vuelos", async (req, res) => {
   res.status(201).json({ insertados: vuelos.length });
 });
 
-// PUT /api/vuelos/:number/:fecha
-// Reemplaza el vuelo identificado por numero + fecha con el body (un solo vuelo).
-app.put("/api/vuelos/:number/:fecha", async (req, res) => {
-  const numero = req.params.number.toUpperCase();
-  const { fecha } = req.params;
-  if (!esFechaReal(fecha)) return res.status(400).json({ error: "La fecha tiene que ser AAAA-MM-DD" });
+// PUT /api/vuelos/:id
+// Reemplaza el vuelo con el body (un solo vuelo).
+app.put("/api/vuelos/:id", async (req, res) => {
+  const id = leerId(req.params.id);
+  if (id === null) return res.status(400).json({ error: "El vuelo no es válido" });
 
   const validacion = await validarVuelos([req.body]);
   if (!validacion.ok) {
@@ -269,7 +274,7 @@ app.put("/api/vuelos/:number/:fecha", async (req, res) => {
 
   // Solo busca entre los vuelos de este piloto: uno ajeno responde 404, como si no existiera.
   const actual = await prisma.vuelo.findFirst({
-    where: { pilotoId, number: numero, date: aFecha(fecha) },
+    where: { id, pilotoId },
     select: { id: true },
   });
   if (!actual) return res.status(404).json({ error: "No existe el vuelo" });
@@ -287,34 +292,26 @@ app.put("/api/vuelos/:number/:fecha", async (req, res) => {
   }
 });
 
-// DELETE /api/vuelos/:number/:fecha
-app.delete("/api/vuelos/:number/:fecha", async (req, res) => {
-  const numero = req.params.number.toUpperCase();
-  const { fecha } = req.params;
-  if (!esFechaReal(fecha)) return res.status(400).json({ error: "La fecha tiene que ser AAAA-MM-DD" });
+// DELETE /api/vuelos/:id
+app.delete("/api/vuelos/:id", async (req, res) => {
+  const id = leerId(req.params.id);
+  if (id === null) return res.status(400).json({ error: "El vuelo no es válido" });
 
-  const borrados = await prisma.vuelo.deleteMany({
-    where: { pilotoId: pilotoDe(res), number: numero, date: aFecha(fecha) },
-  });
+  // El filtro por piloto evita borrar un vuelo ajeno adivinando su id
+  const borrados = await prisma.vuelo.deleteMany({ where: { id, pilotoId: pilotoDe(res) } });
   if (borrados.count === 0) return res.status(404).json({ error: "No existe el vuelo" });
 
   res.status(204).end();
 });
 
-// GET /api/vuelos/:number/mapa?fecha=AAAA-MM-DD
-// Coordenadas de origen y destino para dibujar el mapa. Sin ?fecha= toma el vuelo mas cercano.
-app.get("/api/vuelos/:number/mapa", async (req, res) => {
-  const number = req.params.number.trim().toUpperCase();
-  if (!number) return res.status(400).json({ error: "El número de vuelo no es válido" });
-
-  const fecha = typeof req.query.fecha === "string" ? req.query.fecha : undefined;
-  if (fecha !== undefined && !esFechaReal(fecha)) {
-    return res.status(400).json({ error: "La fecha tiene que ser AAAA-MM-DD" });
-  }
+// GET /api/vuelos/:id/mapa
+// Coordenadas de origen y destino para dibujar el mapa.
+app.get("/api/vuelos/:id/mapa", async (req, res) => {
+  const id = leerId(req.params.id);
+  if (id === null) return res.status(400).json({ error: "El vuelo no es válido" });
 
   const vuelo = await prisma.vuelo.findFirst({
-    where: fecha ? { pilotoId: pilotoDe(res), number, date: aFecha(fecha) } : { pilotoId: pilotoDe(res), number },
-    orderBy: { date: "asc" },
+    where: { id, pilotoId: pilotoDe(res) },
     include: { origin: true, destination: true },
   });
   if (!vuelo) return res.status(404).json({ error: "No existe el vuelo" });
@@ -386,26 +383,27 @@ app.post("/api/importar", async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// 6. Libro de vuelo  (tabla: plan_de_vuelo, ligada a vuelos por numero + fecha)
+// 6. Libro de vuelo  (tabla: plan_de_vuelo, ligada a vuelos por vueloId)
 // -----------------------------------------------------------------------------
 
 // GET /api/libro
 app.get("/api/libro", async (_req, res) => {
-  const hojas = await prisma.planDeVuelo.findMany({ where: { pilotoId: pilotoDe(res) }, orderBy: { fecha: "asc" } });
+  // La hoja no tiene piloto, fecha ni aeropuertos propios: salen de su vuelo.
+  const hojas = await prisma.planDeVuelo.findMany({
+    where: { vuelo: { pilotoId: pilotoDe(res) } },
+    include: { vuelo: { include: { origin: true, destination: true } } },
+    orderBy: { vuelo: { date: "asc" } },
+  });
 
   res.json(
     hojas.map((h) => {
-      const fecha = deFecha(h.fecha);
-      const [anio, mes, dia] = fecha.split("-");
-      const salida: Record<string, string> = {
-        number: h.number,
-        date: fecha,
-        anio,
-        mes: String(Number(mes)),
-        dia: String(Number(dia)),
+      const fecha = deFecha(h.vuelo.date);
+      const salida: Record<string, string | number> = {
+        vueloId: h.vueloId,
+        fecha,
         horaSalida: h.horaSalida,
-        desde: h.desde,
-        hasta: h.hasta,
+        desde: h.vuelo.origin.icao,
+        hasta: h.vuelo.destination.icao,
         horaLlegada: h.horaLlegada,
         finalidadVuelo: h.finalidadVuelo,
         marca: h.marca,
@@ -425,12 +423,12 @@ app.get("/api/libro", async (_req, res) => {
   );
 });
 
-// PUT /api/libro/:number/:fecha
+// PUT /api/libro/:vueloId
 // Crea la hoja del vuelo o la reemplaza si ya existia (upsert).
-app.put("/api/libro/:number/:fecha", async (req, res) => {
-  const number = req.params.number.toUpperCase();
-  const { fecha } = req.params;
-  if (!esFechaReal(fecha)) return res.status(400).json({ error: "La fecha tiene que ser AAAA-MM-DD" });
+// La fecha, el origen y el destino del formulario se guardan en el vuelo.
+app.put("/api/libro/:vueloId", async (req, res) => {
+  const vueloId = leerId(req.params.vueloId);
+  if (vueloId === null) return res.status(400).json({ error: "El vuelo no es válido" });
 
   const validacion = await validarHoja(req.body);
   if (!validacion.ok) return res.status(400).json({ error: "Hay datos inválidos", errores: validacion.errores });
@@ -438,21 +436,31 @@ app.put("/api/libro/:number/:fecha", async (req, res) => {
 
   // El vuelo tiene que ser de este piloto, existir y haber aterrizado.
   const pilotoId = pilotoDe(res);
-  const vuelo = await prisma.vuelo.findUnique({
-    where: { pilotoId_number_date: { pilotoId, number, date: aFecha(fecha) } },
-    select: { dep: true, arr: true },
+  const vuelo = await prisma.vuelo.findFirst({
+    where: { id: vueloId, pilotoId },
+    select: { date: true, dep: true, arr: true },
   });
   if (!vuelo) return res.status(404).json({ error: "No existe el vuelo" });
-  if (!yaAterrizo(fecha, vuelo.dep, vuelo.arr)) {
+  if (!yaAterrizo(deFecha(vuelo.date), vuelo.dep, vuelo.arr)) {
     return res.status(400).json({ error: "El vuelo todavía no se realizó" });
   }
+  // La fecha nueva tampoco puede dejar el vuelo en el futuro
+  if (!yaAterrizo(hoja.fecha, vuelo.dep, vuelo.arr)) {
+    const mensaje = "Con esa fecha el vuelo todavía no se habría realizado";
+    return res.status(400).json({ error: mensaje, errores: { fecha: mensaje } });
+  }
+
+  // validarHoja ya comprobó que los dos codigos existen
+  const aeropuertos = await prisma.aeropuerto.findMany({ where: { icao: { in: [hoja.desde, hoja.hasta] } } });
+  const idPorIcao = new Map(aeropuertos.map((a) => [a.icao, a.id]));
+  const cambiosDelVuelo = {
+    date: aFecha(hoja.fecha),
+    originId: idPorIcao.get(hoja.desde)!,
+    destinationId: idPorIcao.get(hoja.hasta)!,
+  };
 
   const datos = {
-    // La clave es la fecha del vuelo (de la URL), no la que se tipee en el formulario.
-    fecha: aFecha(fecha),
     horaSalida: hoja.horaSalida,
-    desde: hoja.desde,
-    hasta: hoja.hasta,
     horaLlegada: hoja.horaLlegada,
     finalidadVuelo: hoja.finalidadVuelo,
     marca: hoja.marca,
@@ -466,11 +474,20 @@ app.put("/api/libro/:number/:fecha", async (req, res) => {
     ...Object.fromEntries(CAMPOS_TIEMPO.map((campo) => [campo, hoja.tiempos[campo] ?? null])),
   };
 
-  await prisma.planDeVuelo.upsert({
-    where: { pilotoId_number_fecha: { pilotoId, number, fecha: datos.fecha } },
-    create: { pilotoId, number, ...datos },
-    update: datos,
-  });
+  // El vuelo y la hoja se guardan juntos: si algo falla no cambia ninguno.
+  try {
+    await prisma.$transaction([
+      prisma.vuelo.update({ where: { id: vueloId }, data: cambiosDelVuelo }),
+      prisma.planDeVuelo.upsert({ where: { vueloId }, create: { vueloId, ...datos }, update: datos }),
+    ]);
+  } catch (e) {
+    // P2002: ya hay otro vuelo del piloto con ese numero en la fecha nueva
+    if ((e as { code?: string }).code === "P2002") {
+      const mensaje = "Ya existe un vuelo con ese número y fecha";
+      return res.status(409).json({ error: mensaje, errores: { fecha: mensaje } });
+    }
+    throw e;
+  }
 
   res.json({ ok: true });
 });
@@ -478,17 +495,10 @@ app.put("/api/libro/:number/:fecha", async (req, res) => {
 // POST /api/libro/exportar
 app.post("/api/libro/exportar", async (req, res) => {
   const pedidos = req.body;
-  const valido =
-    Array.isArray(pedidos) &&
-    pedidos.length > 0 &&
-    pedidos.every((p) => typeof p?.number === "string" && esFechaReal(p?.date ?? ""));
-  if (!valido) return res.status(400).json({ error: "Se espera una lista de vuelos (number y date)" });
+  const valido = Array.isArray(pedidos) && pedidos.length > 0 && pedidos.every((id) => Number.isInteger(id));
+  if (!valido) return res.status(400).json({ error: "Se espera una lista de ids de vuelos" });
 
-  const vuelos = (pedidos as { number: string; date: string }[]).map((p) => ({
-    number: p.number.toUpperCase(),
-    date: p.date,
-  }));
-  const resultado = await exportarLibro(vuelos, pilotoDe(res));
+  const resultado = await exportarLibro(pedidos as number[], pilotoDe(res));
   if (!resultado.ok) return res.status(400).json({ error: resultado.error });
 
   res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
