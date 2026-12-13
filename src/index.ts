@@ -14,6 +14,7 @@
 //   GET    /api/vuelos/:number/mapa     (S)  origen y destino con coordenadas
 //   GET    /api/programacion            (S)  tipo de actividad de cada dia
 //   POST   /api/programacion            (S)  guarda el tipo de cada dia
+//   POST   /api/importar                (S)  guarda dias y vuelos del .xlsx, todo o nada
 //   GET    /api/libro                   (S)  hojas del libro de vuelo
 //   PUT    /api/libro/:number/:fecha    (S)  crea o reemplaza una hoja
 //   POST   /api/libro/exportar          (S)  devuelve el libro en .xlsx
@@ -53,6 +54,7 @@ import {
   validarHoja,
   validarVuelos,
   yaAterrizo,
+  type NuevoDia,
   type NuevoVuelo,
 } from "./validaciones";
 
@@ -79,6 +81,7 @@ app.use((req, _res, next) => {
 app.use("/api/vuelos", requerirSesion); // incluye /api/vuelos/:number/mapa
 app.use("/api/programacion", requerirSesion);
 app.use("/api/libro", requerirSesion); // incluye /api/libro/exportar
+app.use("/api/importar", requerirSesion);
 
 // Convierte un NuevoVuelo (ya validado) en los datos que guarda Prisma.
 // Lo usan POST y PUT de /api/vuelos. idPorIata: codigo IATA -> id del aeropuerto.
@@ -101,6 +104,29 @@ function datosDeVuelo(vuelo: NuevoVuelo, idPorIata: Map<string, number>, pilotoI
 async function idsPorIata(codigos: string[]) {
   const aeropuertos = await prisma.aeropuerto.findMany({ where: { iata: { in: codigos } } });
   return new Map(aeropuertos.map((a) => [a.iata, a.id]));
+}
+
+// Devuelve los "numero fecha" que no se pueden guardar: los que este piloto ya tiene en la base
+// y los repetidos dentro del mismo envio. Lo usan POST /api/vuelos y POST /api/importar.
+async function buscarDuplicados(vuelos: NuevoVuelo[], pilotoId: number) {
+  const etiqueta = (numero: string, fecha: string) => `${numero} ${fecha}`;
+  const yaGuardados = await prisma.vuelo.findMany({
+    where: { pilotoId, OR: vuelos.map((v) => ({ number: v.number, date: aFecha(v.date) })) },
+    select: { number: true, date: true },
+  });
+  const enEnvio = vuelos.map((v) => etiqueta(v.number, v.date));
+  const repetidos = enEnvio.filter((e, i) => enEnvio.indexOf(e) !== i);
+  return [...new Set([...yaGuardados.map((v) => etiqueta(v.number, deFecha(v.date))), ...repetidos])];
+}
+
+// El upsert de un dia de programacion: lo crea o, si ya existe, le cambia el tipo.
+// No se ejecuta hasta que un await o un $transaction lo use.
+function guardarDia(dia: NuevoDia, pilotoId: number) {
+  return prisma.programacion.upsert({
+    where: { pilotoId_date: { pilotoId, date: aFecha(dia.date) } },
+    update: { type: dia.type },
+    create: { pilotoId, date: aFecha(dia.date), type: dia.type },
+  });
 }
 
 // -----------------------------------------------------------------------------
@@ -215,17 +241,7 @@ app.post("/api/vuelos", async (req, res) => {
   const vuelos = validacion.vuelos;
   const pilotoId = pilotoDe(res);
 
-  // Duplicados: los que ya estan en la base (de ESTE piloto) + los repetidos dentro del mismo envio.
-  const etiqueta = (numero: string, fecha: string) => `${numero} ${fecha}`;
-  const yaGuardados = await prisma.vuelo.findMany({
-    where: { pilotoId, OR: vuelos.map((v) => ({ number: v.number, date: aFecha(v.date) })) },
-    select: { number: true, date: true },
-  });
-  const enEnvio = vuelos.map((v) => etiqueta(v.number, v.date));
-  const repetidos = enEnvio.filter((e, i) => enEnvio.indexOf(e) !== i);
-  const duplicados = [
-    ...new Set([...yaGuardados.map((v) => etiqueta(v.number, deFecha(v.date))), ...repetidos]),
-  ];
+  const duplicados = await buscarDuplicados(vuelos, pilotoId);
   if (duplicados.length > 0) {
     return res.status(409).json({ error: "Ya existen vuelos con esos números", duplicados });
   }
@@ -329,17 +345,44 @@ app.post("/api/programacion", async (req, res) => {
 
   const pilotoId = pilotoDe(res);
 
-  await prisma.$transaction(
-    validacion.dias.map((d) =>
-      prisma.programacion.upsert({
-        where: { pilotoId_date: { pilotoId, date: aFecha(d.date) } },
-        update: { type: d.type },
-        create: { pilotoId, date: aFecha(d.date), type: d.type },
-      }),
-    ),
-  );
+  await prisma.$transaction(validacion.dias.map((d) => guardarDia(d, pilotoId)));
 
   res.status(201).json({ guardados: validacion.dias.length });
+});
+
+// -----------------------------------------------------------------------------
+// Importacion del .xlsx  (tablas: programacion + vuelos)
+// -----------------------------------------------------------------------------
+
+// POST /api/importar   body: { dias: [{ date, type }], vuelos: [NuevoVuelo] }
+// Guarda TODO o NADA. 201 ok | 400 fila invalida | 409 algun vuelo ya existe.
+app.post("/api/importar", async (req, res) => {
+  const { dias, vuelos } = (req.body ?? {}) as { dias?: unknown; vuelos?: unknown };
+
+  // 1) Validar las dos listas antes de escribir nada.
+  const validacionDias = validarDias(dias);
+  const validacionVuelos = await validarVuelos(vuelos);
+  if (!validacionDias.ok || !validacionVuelos.ok) {
+    const errores = [
+      ...(validacionDias.ok ? [] : validacionDias.errores.map((e) => ({ ...e, mensaje: `Días: ${e.mensaje}` }))),
+      ...(validacionVuelos.ok ? [] : validacionVuelos.errores),
+    ];
+    return res.status(400).json({ error: "Hay filas con datos inválidos", errores });
+  }
+
+  const pilotoId = pilotoDe(res);
+  const duplicados = await buscarDuplicados(validacionVuelos.vuelos, pilotoId);
+  if (duplicados.length > 0) {
+    return res.status(409).json({ error: "Ya existen vuelos con esos números", duplicados });
+  }
+
+  const ids = await idsPorIata(validacionVuelos.vuelos.flatMap((v) => [v.from, v.to]));
+  await prisma.$transaction([
+    ...validacionDias.dias.map((d) => guardarDia(d, pilotoId)),
+    ...validacionVuelos.vuelos.map((v) => prisma.vuelo.create({ data: datosDeVuelo(v, ids, pilotoId) })),
+  ]);
+
+  res.status(201).json({ dias: validacionDias.dias.length, vuelos: validacionVuelos.vuelos.length });
 });
 
 // -----------------------------------------------------------------------------
