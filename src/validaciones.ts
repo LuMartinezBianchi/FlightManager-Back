@@ -252,6 +252,25 @@ export async function validarHoja(
     tiempos[campo] = tiempoADecimal(texto);
   }
 
+  // Ningun tiempo de vuelo puede superar lo que va de la salida a la llegada (el adiestrador terrestre no es vuelo).
+  if (!errores.horaSalida && !errores.horaLlegada) {
+    // Si llega antes de la hora de salida, cruzo la medianoche
+    const duracion = (minutosDelDia(horaLlegada) - minutosDelDia(horaSalida) + 1440) % 1440;
+    const texto = decimalATiempo(duracion / 60);
+    const minutosDe = (campo: CampoTiempo) => Math.round((tiempos[campo] ?? 0) * 60);
+
+    for (const campo of CAMPOS_TIEMPO) {
+      if (campo !== "adiestradorTerrestre" && minutosDe(campo) > duracion) {
+        errores[campo] = `No puede superar la duración del vuelo (${texto})`;
+      }
+    }
+    // Sobre aerodromo y travesia (las primeras 8 columnas) no se superponen: tambien se suman
+    const columnas = CAMPOS_TIEMPO.slice(0, 8).filter((campo) => minutosDe(campo) > 0);
+    if (columnas.reduce((total, campo) => total + minutosDe(campo), 0) > duracion) {
+      for (const campo of columnas) errores[campo] ??= `Sobre aeródromo y travesía suman más que el vuelo (${texto})`;
+    }
+  }
+
   // Cantidades opcionales (0 a 99).
   const cantidad = (clave: string): number | null => {
     const texto = leer(d[clave]);
