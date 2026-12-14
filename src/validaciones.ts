@@ -231,7 +231,7 @@ export async function validarHoja(
 
   const marca = leer(d.marca).toUpperCase();
   const matricula = leer(d.matricula).toUpperCase();
-  if (!/^[A-Z0-9-]{2,10}$/.test(marca)) errores.marca = "Marca inválida";
+  if (!/^(?=.*[A-Z])[A-Z0-9-]{2,10}$/.test(marca)) errores.marca = "Marca inválida";
   if (!/^[A-Z0-9-]{4,10}$/.test(matricula)) errores.matricula = "Matrícula inválida";
 
   const potencia = entero(leer(d.potencia), 1, 999999);
