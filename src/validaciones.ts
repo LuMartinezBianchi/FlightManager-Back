@@ -87,7 +87,6 @@ export async function validarVuelos(
     if (!esFechaReal(date)) errores.push({ fila: n, mensaje: "La fecha no es válida (AAAA-MM-DD)" });
     if (!IATA.test(from)) errores.push({ fila: n, mensaje: "Origen inválido (código IATA de 3 letras)" });
     if (!IATA.test(to)) errores.push({ fila: n, mensaje: "Destino inválido (código IATA de 3 letras)" });
-    if (from && from === to) errores.push({ fila: n, mensaje: "El origen no puede ser igual al destino" });
     if (!HORA.test(dep)) errores.push({ fila: n, mensaje: "La hora de salida no es válida (HH:mm)" });
     if (!HORA.test(arr)) errores.push({ fila: n, mensaje: "La hora de llegada no es válida (HH:mm)" });
     if (errores.length > antes) return;
@@ -157,7 +156,7 @@ export function validarDias(
 }
 
 // -----------------------------------------------------------------------------
-// 4. Libro de vuelo  (PUT /api/libro/:number/:fecha)
+// 4. Libro de vuelo  (PUT /api/libro/:vueloId)
 // -----------------------------------------------------------------------------
 
 // Campos de tiempo del formulario ("h:mm"), todos opcionales. En la base van en horas decimales.
@@ -170,6 +169,7 @@ export const CAMPOS_TIEMPO = [
 
 type CampoTiempo = (typeof CAMPOS_TIEMPO)[number];
 
+// fecha, desde y hasta se guardan en el vuelo, no en la hoja.
 export type HojaValida = {
   fecha: string;
   horaSalida: string;
@@ -213,10 +213,8 @@ export async function validarHoja(
   const d = (entrada ?? {}) as Record<string, unknown>;
   const errores: Record<string, string> = {};
 
-  // La fecha llega partida en anio / mes / dia.
-  const dia = leer(d.dia);
-  const fecha = `${leer(d.anio)}-${leer(d.mes).padStart(2, "0")}-${dia.padStart(2, "0")}`;
-  if (!esFechaReal(fecha)) errores.dia = "La fecha no existe";
+  const fecha = leer(d.fecha); // AAAA-MM-DD
+  if (!esFechaReal(fecha)) errores.fecha = "La fecha no existe";
 
   const horaSalida = leer(d.horaSalida);
   const horaLlegada = leer(d.horaLlegada);
@@ -233,7 +231,7 @@ export async function validarHoja(
 
   const marca = leer(d.marca).toUpperCase();
   const matricula = leer(d.matricula).toUpperCase();
-  if (!/^[A-Z0-9-]{2,10}$/.test(marca)) errores.marca = "Marca inválida";
+  if (!/^(?=.*[A-Z])[A-Z0-9-]{2,10}$/.test(marca)) errores.marca = "Marca inválida";
   if (!/^[A-Z0-9-]{4,10}$/.test(matricula)) errores.matricula = "Matrícula inválida";
 
   const potencia = entero(leer(d.potencia), 1, 999999);
@@ -252,6 +250,25 @@ export async function validarHoja(
       continue;
     }
     tiempos[campo] = tiempoADecimal(texto);
+  }
+
+  // Ningun tiempo de vuelo puede superar lo que va de la salida a la llegada (el adiestrador terrestre no es vuelo).
+  if (!errores.horaSalida && !errores.horaLlegada) {
+    // Si llega antes de la hora de salida, cruzo la medianoche
+    const duracion = (minutosDelDia(horaLlegada) - minutosDelDia(horaSalida) + 1440) % 1440;
+    const texto = decimalATiempo(duracion / 60);
+    const minutosDe = (campo: CampoTiempo) => Math.round((tiempos[campo] ?? 0) * 60);
+
+    for (const campo of CAMPOS_TIEMPO) {
+      if (campo !== "adiestradorTerrestre" && minutosDe(campo) > duracion) {
+        errores[campo] = `No puede superar la duración del vuelo (${texto})`;
+      }
+    }
+    // Sobre aerodromo y travesia (las primeras 8 columnas) no se superponen: tambien se suman
+    const columnas = CAMPOS_TIEMPO.slice(0, 8).filter((campo) => minutosDe(campo) > 0);
+    if (columnas.reduce((total, campo) => total + minutosDe(campo), 0) > duracion) {
+      for (const campo of columnas) errores[campo] ??= `Sobre aeródromo y travesía suman más que el vuelo (${texto})`;
+    }
   }
 
   // Cantidades opcionales (0 a 99).
